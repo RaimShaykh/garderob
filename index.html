@@ -142,6 +142,10 @@
   .linkbtn{background:none;border:0;color:var(--indigo);font-size:12px;letter-spacing:.04em;cursor:pointer;padding:4px;text-decoration:underline}
   .install{display:none}
   .vision-status{font-size:11px;color:var(--taupe);letter-spacing:.02em;min-height:14px;margin:-8px 0 12px}
+  .garment-chooser{margin:-4px 0 14px}
+  .garment-chooser:empty{margin:0}
+  .chooser-head{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--taupe);margin-bottom:8px}
+  .chooser-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;margin-bottom:6px;font-size:13px}
   .parse-results{margin-top:10px}
   .pthumb{border:1px solid var(--line);border-radius:7px;overflow:hidden;cursor:pointer;background:#fff;aspect-ratio:3/4}
   .pthumb img{width:100%;height:100%;object-fit:cover;display:block}
@@ -269,6 +273,7 @@
       <div class="hint">Сфотографировать<br>или выбрать фото</div>
     </div>
     <div class="vision-status" id="visionStatus"></div>
+    <div class="garment-chooser" id="garmentChooser"></div>
 
     <div class="field">
       <label>категория</label>
@@ -697,6 +702,7 @@ function openItemModal(id){
   document.getElementById('deleteBtn').style.display = existing?'block':'none';
   document.getElementById('nameInput').value = draft.name;
   document.getElementById('visionStatus').textContent='';
+  document.getElementById('garmentChooser').innerHTML='';
 
   const pp=document.getElementById('photoPick');
   pp.innerHTML = draft.img ? `<img src="${draft.img}" alt="">` : '<div class="hint">Сфотографировать<br>или выбрать фото</div>';
@@ -790,6 +796,102 @@ function matchReference(){
     result.appendChild(m);
   });
   if(!found){result.innerHTML='<div class="m empty">В гардеробе нет подходящих категорий</div>';}
+}
+
+/* ---------- ИИ vision через OpenRouter (api/analyze) ---------- */
+async function analyzeWithAI(dataUrl){
+  const r=await fetch(PARSE_BASE+'/api/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image:dataUrl})});
+  if(!r.ok)throw new Error('analyze '+r.status);
+  return r.json();
+}
+function clamp01(v){return Math.max(0,Math.min(1,v));}
+function cropToBox(dataUrl,box){
+  return new Promise((res)=>{
+    const img=new Image();
+    img.onload=()=>{
+      const W=img.naturalWidth,H=img.naturalHeight;
+      const xa=clamp01(Math.min(box[0],box[2])-0.04), ya=clamp01(Math.min(box[1],box[3])-0.04);
+      const xb=clamp01(Math.max(box[0],box[2])+0.04), yb=clamp01(Math.max(box[1],box[3])+0.04);
+      const sx=xa*W, sy=ya*H, sw=Math.max(8,(xb-xa)*W), sh=Math.max(8,(yb-ya)*H);
+      const maxd=900, scale=Math.min(1,maxd/Math.max(sw,sh));
+      const c=document.createElement('canvas');c.width=Math.round(sw*scale);c.height=Math.round(sh*scale);
+      try{c.getContext('2d').drawImage(img,sx,sy,sw,sh,0,0,c.width,c.height);res(c.toDataURL('image/jpeg',0.82));}catch(e){res(dataUrl);}
+    };
+    img.onerror=()=>res(dataUrl);
+    img.src=dataUrl;
+  });
+}
+function applyGarmentToDraft(g,style){
+  draft.category=g.category;
+  draft.subtype=g.subtype||'';
+  draft.colors=new Set(g.colors||[]);
+  draft.material=g.material||null;
+  draft.cut=g.cut||null;
+  draft.warmth=g.season||draft.warmth;
+  if(style&&style.length)draft.style=new Set(style);
+}
+async function runItemVision(dataUrl){
+  const status=document.getElementById('visionStatus');
+  document.getElementById('garmentChooser').innerHTML='';
+  status.textContent='Распознаю одежду через ИИ…';
+  try{
+    const res=await analyzeWithAI(dataUrl);
+    const gs=res.garments||[];
+    if(gs.length>1){renderGarmentChooser(dataUrl,gs,res.style||[]);status.textContent='На фото несколько вещей.';return;}
+    if(gs.length===1){
+      const g=gs[0];
+      if(g.box){draft.img=await cropToBox(dataUrl,g.box);document.getElementById('photoPick').innerHTML=`<img src="${draft.img}" alt="">`;}
+      applyGarmentToDraft(g,res.style||[]);
+      refreshModalChips();
+      status.textContent='ИИ распознал: '+(g.subtype||CAT_RU[g.category]);
+      return;
+    }
+    throw new Error('empty');
+  }catch(e){
+    status.textContent='ИИ недоступен, распознаю на устройстве…';
+    analyzePhoto(dataUrl,()=>refreshModalChips());
+  }
+}
+function renderGarmentChooser(dataUrl,garments,style){
+  const box=document.getElementById('garmentChooser');
+  box.innerHTML='';
+  box.appendChild(el('div','chooser-head','ИИ нашёл несколько вещей:'));
+  garments.forEach(g=>{
+    const row=el('div','chooser-row');
+    row.appendChild(el('span',null,`${escapeHtml(g.subtype||CAT_RU[g.category])}${g.colors&&g.colors[0]?' · '+escapeHtml(g.colors[0]):''}`));
+    const b=el('button','linkbtn','выбрать эту');
+    b.onclick=async()=>{
+      if(g.box){draft.img=await cropToBox(dataUrl,g.box);document.getElementById('photoPick').innerHTML=`<img src="${draft.img}" alt="">`;}
+      applyGarmentToDraft(g,style);refreshModalChips();box.innerHTML='';
+      document.getElementById('visionStatus').textContent='Выбрано: '+(g.subtype||CAT_RU[g.category]);
+    };
+    row.appendChild(b);
+    box.appendChild(row);
+  });
+  const all=el('button','btn indigo','Добавить все по отдельности');
+  all.style.width='100%';all.style.marginTop='8px';
+  all.onclick=()=>addAllGarments(dataUrl,garments,style);
+  box.appendChild(all);
+}
+async function addAllGarments(dataUrl,garments,style){
+  for(const g of garments){
+    const img=g.box?await cropToBox(dataUrl,g.box):dataUrl;
+    await put('items',{id:uid(),img,category:g.category,colors:g.colors||[],warmth:g.season||'mid',style:style||[],cut:g.cut||null,material:g.material||null,subtype:g.subtype||'',name:'',createdAt:Date.now()});
+  }
+  await reload();closeModal();toast('Добавлено вещей: '+garments.length);
+}
+async function runRefVision(dataUrl){
+  try{
+    const res=await analyzeWithAI(dataUrl);
+    const gs=res.garments||[];
+    if(!gs.length)throw new Error('empty');
+    refState.slots=new Set();refState.colors=new Set();
+    gs.forEach(g=>{refState.slots.add(g.category);(g.colors||[]).forEach(c=>refState.colors.add(c));});
+    if(res.style&&res.style.length)refState.style=res.style[0];
+    setupRefControls();
+  }catch(e){
+    analyzeReference(dataUrl);
+  }
 }
 
 /* ---------- vision on reference + парсинг сайта ---------- */
@@ -897,7 +999,7 @@ async function selectParsedLook(l){
     refState.img=dataUrl;
     document.getElementById('refImgBox').innerHTML=`<img src="${dataUrl}" alt="">`;
     refState.colors=new Set();refState.slots=new Set();
-    await analyzeReference(dataUrl);
+    await runRefVision(dataUrl);
     document.getElementById('tab-ref').scrollIntoView({behavior:'smooth',block:'start'});
     toast('Референс выбран, проверь параметры и собери лук');
   }catch(e){
@@ -960,11 +1062,11 @@ function wireEvents(){
     if(fp._target==='ref'){
       refState.img=data;
       document.getElementById('refImgBox').innerHTML=`<img src="${data}" alt="">`;
-      analyzeReference(data);
+      runRefVision(data);
     }else{
       draft.img=data;
       document.getElementById('photoPick').innerHTML=`<img src="${data}" alt="">`;
-      analyzePhoto(data,()=>refreshModalChips());
+      runItemVision(data);
     }
     fp.value='';
   };
